@@ -32,7 +32,7 @@ The extension registers two hooks that bracket the guidance chain.
 | Sentinel | pre-CFG | 12.5 | Runs before the guidance extensions. Records the plain CFG output. No UI. |
 | Regulator | post-CFG | 16.5 | Runs at the end of the chain. Measures the accumulated correction and clamps it. |
 
-The two are separate components because they must sit on opposite sides of the chain; they share state through a module-level dict.
+The two components share state through a module-level dict.
 
 Both expose a `_sd_webui_priority` attribute and are inserted at their fixed position rather than appended in extension load order. This matters more here than for a single-hook extension: the measurement is only meaningful if the sentinel really did run before every guidance extension and the regulator really did run after all of them. If the bracket is broken, the regulator measures an incomplete correction and clamps against it, which produces a wrong result silently rather than an error.
 
@@ -141,7 +141,7 @@ https://github.com/seti9585/sd-webui-CFGRegulator
 | Sentinel | pre-CFG | 12.5 | ガイダンス拡張より前で動作。素の CFG 出力を記録するだけ。UI なし。 |
 | Regulator | post-CFG | 16.5 | チェーンの最後で動作。合計補正量を計測してクランプする。 |
 
-両者はチェーンの反対側に配置される必要があるため、別コンポーネントに分かれています。状態はモジュール内の共有 dict で受け渡します。
+両コンポーネントは、モジュール内の共有 dict で状態を受け渡します。
 
 いずれも `_sd_webui_priority` 属性を持ち、拡張機能のロード順で末尾に追加されるのではなく、固定位置に挿入されます。単一フックの拡張機能よりも、ここでは順序の重要度が高くなります。計測が意味を持つのは、Sentinel が本当に全ガイダンス拡張より前で動き、Regulator が本当に全部より後で動いた場合だけだからです。この挟み込みが崩れると、Regulator は未完成の補正量を計測してクランプすることになり、エラーではなく静かに誤った結果を返します。
 
