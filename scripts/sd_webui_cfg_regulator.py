@@ -1,5 +1,5 @@
 """
-sd-webui-CFGRegulator — Guidance-stack limiter for Forge-derived WebUIs
+sd-webui-CFGRegulator - Guidance-stack limiter for Forge-derived WebUIs
 =======================================================================
 Location : extensions/sd-webui-CFGRegulator/scripts/sd_webui_cfg_regulator.py
 
@@ -10,10 +10,18 @@ Two Script classes cooperate:
     RegulatorScript (sorting_priority 16.0)  clamps the stack's accumulated
                                              correction after every hook has run
 
-They must be separate classes because reForge orders hooks by Script
-sorting_priority: the sentinel has to register before TCFG (13.0) and the
-regulator after MaHiRo (15.5). The single Enable / k UI lives on the regulator;
-the sentinel has no UI and only records state when the regulator is enabled.
+They must be separate classes because the two hooks sit at opposite ends of
+the guidance stack: the sentinel ahead of TCFG (13.0), the regulator behind
+everything else. The single Enable / k UI lives on the regulator; the sentinel
+has no UI and only records state when the regulator is enabled.
+
+Ordering note (v1.1): sorting_priority does NOT order the hooks on reForge -
+it only orders the UI accordions, while hook registration runs in script LOAD
+order (alphabetical by extension directory). Ordering is now enforced inside
+sd_webui_cfg_regulator/core.py: the regulator is priority-inserted at 16.5 on
+every backend, and the sentinel is inserted at the front of the pre-CFG list.
+The sorting_priority values below are kept only so the accordions appear in a
+sensible place.
 
 Compatibility:
     reForge / Forge Classic / Forge Neo / Forge (all Forge / ldm_patched
@@ -28,7 +36,7 @@ from functools import partial
 from typing import Any
 
 # ---------------------------------------------------------------------------
-# sys.path — ensure the extension root is importable (not guaranteed on all forks)
+# sys.path - ensure the extension root is importable (not guaranteed on all forks)
 # ---------------------------------------------------------------------------
 _EXT_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if _EXT_ROOT not in sys.path:
@@ -70,14 +78,14 @@ def _warn_no_forge(context: str = "") -> None:
 
 
 # ---------------------------------------------------------------------------
-# Sentinel Script — records the pristine base CFG output (no UI)
+# Sentinel Script - records the pristine base CFG output (no UI)
 # ---------------------------------------------------------------------------
 
 class CFGRegulatorSentinelScript(scripts.Script):
     """Head of the pair. Registers the sentinel hook before the guidance stack.
 
-    sorting_priority 12.5 runs this Script's hook registration before TCFG
-    (13.0), so on reForge the pre-CFG hook sees a pristine conds_out.
+    The pre-CFG hook is inserted at the front of the list by core.py, so it
+    sees a pristine conds_out no matter when this Script happens to run.
     """
 
     sorting_priority = 12.5
@@ -109,17 +117,18 @@ class CFGRegulatorSentinelScript(scripts.Script):
 
 
 # ---------------------------------------------------------------------------
-# Regulator Script — the Enable / k UI and the clamping hook
+# Regulator Script - the Enable / k UI and the clamping hook
 # ---------------------------------------------------------------------------
 
 class CFGRegulatorScript(scripts.Script):
     """Tail of the pair. Clamps the stacked guidance correction.
 
-    sorting_priority 16.0 runs this after MaHiRo (15.5) so the regulator sees
-    the fully-stacked post-CFG output.
+    The post-CFG hook is priority-inserted at 16.5 by core.py, so it sees the
+    fully-stacked output (including CFGNorm at 16.0) regardless of the order in
+    which extensions are loaded.
     """
 
-    sorting_priority = 16.0
+    sorting_priority = 16.5
 
     def title(self) -> str:
         return "CFG Regulator"
