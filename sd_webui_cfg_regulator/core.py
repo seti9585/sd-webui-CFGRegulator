@@ -1,5 +1,5 @@
 """
-core.py — CFG Regulator (guidance-stack limiter)
+core.py - CFG Regulator (guidance-stack limiter)
 =================================================
 Location: extensions/sd-webui-CFGRegulator/sd_webui_cfg_regulator/core.py
 
@@ -44,6 +44,41 @@ Backend-adaptive hooking (same pattern as the rest of the SETI suite):
                                             first by priority)
                                 regulator = Post-CFG (inserted last)
 
+Registration order (v1.1)
+-------------------------
+Earlier releases assumed that on reForge the Script sorting_priority also
+orders the hooks, and therefore appended the regulator plainly:
+
+    "appended; Script order already places it after MaHiRo (15.5)"
+
+That assumption is false. In reForge (A1111 1.10 RC base) sorting_priority
+only orders the UI accordions; process_before_every_sampling callbacks run in
+script LOAD order, i.e. the alphabetical order of the extension directories.
+"sd-webui-CFGRegulator" sorts before "sd-webui-FreSca" and "sd-webui-MaHiRo",
+so the limiter was in fact registered - and therefore ran - BEFORE most of the
+stack it is supposed to measure. It clamped a correction that had not been
+applied yet.
+
+v1.1 inserts by priority on BOTH backends, so the regulator lands last
+regardless of load order.
+
+The two hooks have different ordering requirements and are handled differently:
+
+  * regulator (post-CFG, priority 16.5) participates in the suite's priority
+    ordering via _priority_insert_post_cfg. 16.5 is above CFGNorm's 16.0 so
+    the limiter measures the fully finished output, including CFGNorm's
+    normalization. (Earlier releases used 16.0, colliding with CFGNorm.)
+
+  * sentinel (pre-CFG on reForge) must be FIRST, unconditionally - not merely
+    ordered relative to tagged siblings. Applying the priority-insert helper
+    here would be actively harmful: that helper leaves untagged third-party
+    hooks where they are and inserts only ahead of the first TAGGED hook with
+    a greater priority, so while TCFG / SkimmedCFG / DifferenceCFG carry no
+    priority attribute the sentinel would be appended at the END and would
+    record an already-modified conds_out. It is therefore inserted at index 0.
+    This is safe for anything else in the list because the sentinel is a
+    passive observer: it returns conds_out untouched and only records state.
+
 Scope
 -----
 The regulator only sees corrections that land in the post-CFG denoised the
@@ -63,10 +98,41 @@ is a single system rather than two independent extensions.
 """
 
 import logging
+import os
+import sys
 
 import torch
 
 logger = logging.getLogger(__name__)
+
+
+# ---------------------------------------------------------------------------
+# SETI-suite debug helper (duplicated per extension; variable name is the
+# suite-wide convention, implementation stands alone)
+# ---------------------------------------------------------------------------
+
+def _read_debug_level() -> int:
+    """Parse SD_WEBUI_SETI_DEBUG once at import. Any unparsable value -> 0.
+
+    0 -> off, 1 -> registration-time diagnostics, 2 -> reserved for per-step.
+    """
+    raw = os.environ.get("SD_WEBUI_SETI_DEBUG", "")
+    try:
+        return max(0, int(raw))
+    except (TypeError, ValueError):
+        return 0
+
+
+_DEBUG_LEVEL = _read_debug_level()
+
+
+def _debug_log(msg: str) -> None:
+    """Emit on both channels (reForge shows module-level logger output, Forge
+    Neo suppresses it and only shows the stderr print). Callers gate on
+    _DEBUG_LEVEL so the disabled path costs nothing."""
+    logger.warning(msg)
+    print(msg, file=sys.stderr)
+
 
 MARKER = "sd_webui_cfg_regulator_v1"
 
@@ -75,7 +141,11 @@ _ROLE_ATTR = "_sd_webui_cfg_regulator_role"
 _PRIO_ATTR = "_sd_webui_priority"
 
 _SENTINEL_PRIORITY = 12.5
-_REGULATOR_PRIORITY = 16.0
+
+# Mirrors CFGRegulatorScript.sorting_priority in the script layer; kept in sync
+# manually. 16.5 (was 16.0) puts the limiter strictly after CFGNorm (16.0), so
+# the correction it measures includes every other post-CFG hook of the suite.
+_REGULATOR_PRIORITY = 16.5
 
 # Below this base-guidance norm there is effectively no CFG push to scale
 # against, so clamping is skipped to avoid removing the stack's whole effect.
@@ -131,7 +201,8 @@ def _is_forge_neo_backend() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Priority-ordered insertion for Forge Neo's post-cfg list (duplicated)
+# Priority-ordered insertion for the post-CFG list (duplicated helper; used on
+# every backend since v1.1, not just Forge Neo)
 # ---------------------------------------------------------------------------
 
 def _priority_insert_post_cfg(unet, fn) -> None:
@@ -154,6 +225,26 @@ def _priority_insert_post_cfg(unet, fn) -> None:
     unet.model_options[key] = existing[:insert_at] + [fn] + existing[insert_at:]
 
 
+def _insert_pre_cfg_first(unet, fn) -> None:
+    """Insert fn at index 0 of unet.model_options["sampler_pre_cfg_function"].
+
+    Deliberately NOT the priority-ordered helper. The sentinel's requirement is
+    absolute rather than relative: it must observe a pristine conds_out, so it
+    has to precede every other pre-CFG hook, including third-party hooks and
+    suite hooks that do not (yet) carry a priority attribute. The priority
+    helper would append it behind those, defeating the whole mechanism.
+
+    Front insertion is harmless to the displaced hooks because the sentinel
+    returns conds_out unmodified; it only records state.
+
+    A new list is built rather than mutating in place, matching the semantics
+    of ldm_patched's set_model_sampler_pre_cfg_function.
+    """
+    key = "sampler_pre_cfg_function"
+    existing = unet.model_options.get(key, [])
+    unet.model_options[key] = [fn] + existing
+
+
 # ---------------------------------------------------------------------------
 # Norm helper
 # ---------------------------------------------------------------------------
@@ -174,7 +265,7 @@ def _l2_per_sample(x):
 # ---------------------------------------------------------------------------
 
 def _make_sentinel_pre_fn():
-    """reForge / Forge Classic — PRE-CFG.
+    """reForge / Forge Classic - PRE-CFG.
 
     conds_out is pristine here because the sentinel Script (priority 12.5)
     registered its pre-CFG hook before every other SETI guidance Script. The
@@ -202,7 +293,7 @@ def _make_sentinel_pre_fn():
 
 
 def _make_sentinel_post_fn():
-    """Forge Neo — POST-CFG.
+    """Forge Neo - POST-CFG.
 
     On Forge Neo cond/uncond predictions are raw (fresh per hook), so the
     pristine base is reconstructed from them regardless of this hook's position.
@@ -320,7 +411,7 @@ def is_enabled() -> bool:
 
 
 # ---------------------------------------------------------------------------
-# Public API — sentinel
+# Public API - sentinel
 # ---------------------------------------------------------------------------
 
 def remove_sentinel_patches(unet) -> None:
@@ -336,15 +427,23 @@ def apply_sentinel(unet):
     remove_sentinel_patches(unet)
     if _is_forge_neo_backend():
         _priority_insert_post_cfg(unet, _make_sentinel_post_fn())
-        logger.debug("[CFGRegulator] sentinel registered (Forge Neo post-CFG)")
+        where = "Forge Neo post-CFG (priority-inserted)"
     else:
-        unet.set_model_sampler_pre_cfg_function(_make_sentinel_pre_fn())
-        logger.debug("[CFGRegulator] sentinel registered (reForge pre-CFG)")
+        # v1.1: front insertion instead of a plain append. See the module
+        # docstring - the sentinel must precede every other pre-CFG hook.
+        _insert_pre_cfg_first(unet, _make_sentinel_pre_fn())
+        where = "reForge pre-CFG (inserted first)"
+    logger.debug("[CFGRegulator] sentinel registered (%s)", where)
+    if _DEBUG_LEVEL >= 1:
+        _debug_log(
+            f"[SETI-DEBUG][CFGRegulator] sentinel registered: "
+            f"priority={_SENTINEL_PRIORITY} via {where}"
+        )
     return unet
 
 
 # ---------------------------------------------------------------------------
-# Public API — regulator
+# Public API - regulator
 # ---------------------------------------------------------------------------
 
 def remove_regulator_patches(unet) -> None:
@@ -354,16 +453,22 @@ def remove_regulator_patches(unet) -> None:
 def apply_regulator(unet, k: float):
     """Register the regulator as a Post-CFG hook on either backend.
 
-      * Forge Neo               -> priority-ordered to run last (after MaHiRo).
-      * reForge / Forge Classic -> appended; Script order already places it
-                                    after MaHiRo (15.5) since priority is 16.0.
+    Priority-inserted on BOTH backends since v1.1, so priority 16.5 puts it
+    last in the chain regardless of extension load order. The previous reForge
+    branch appended plainly on the assumption that Script sorting_priority
+    ordered the hooks; it does not, and the limiter ran ahead of most of the
+    stack it measures.
     """
     remove_regulator_patches(unet)
     fn = _make_regulator_fn(float(k))
-    if _is_forge_neo_backend():
-        _priority_insert_post_cfg(unet, fn)
-        logger.debug("[CFGRegulator] regulator registered (Forge Neo post-CFG)")
-    else:
-        unet.set_model_sampler_post_cfg_function(fn)
-        logger.debug("[CFGRegulator] regulator registered (reForge post-CFG)")
+    _priority_insert_post_cfg(unet, fn)
+    logger.debug("[CFGRegulator] regulator registered (post-CFG, priority %s)",
+                 _REGULATOR_PRIORITY)
+    if _DEBUG_LEVEL >= 1:
+        _debug_log(
+            f"[SETI-DEBUG][CFGRegulator] regulator registered: "
+            f"priority={_REGULATOR_PRIORITY} k={float(k)}; the sampling-time "
+            f"chain dump emitted by sd-webui-FreSca is the authoritative "
+            f"call order"
+        )
     return unet
